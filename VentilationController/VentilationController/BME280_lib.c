@@ -2,6 +2,18 @@
 #include "BME280_lib.h"
 #include "stm32_cmsis_system_configuration.h"
 
+/*------------------------------------------------------------------Прототипы статических функций-------------------------------------------------------------*/
+static BME280_Status I2C1_Check_Bus_Error(void); //Проверка ошибок шины I2C1
+static BME280_Status I2C1_Wait_Idle(void); //Ожидание освобождения шины I2C1
+static BME280_Status I2C1_Wait_Set_SR1(uint32_t flag); //Ожидание установки флага в SR1
+static BME280_Status I2C1_Wait_Addr(void); //Ожидание ответа по адресу
+static BME280_Status I2C1_Wait_STOP(void); //Ожидание завершения STOP
+static BME280_Status BME280_Read_Registers(uint8_t reg, uint8_t *buffer, uint8_t length); //Прочитать несколько регистров BME280 подряд
+static BME280_Status BME280_Read_Calibration(void); //Читает калибровочные коэффициенты
+/*------------------------------------------------------------------Прототипы статических функций-------------------------------------------------------------*/
+
+
+
 static uint8_t address_device = 0; //Адрес устройства после сканирования шины I2C1. 0x76 для моего датчика
 static const uint8_t BME280_ID = 0x60; //Идентификатор BME280
 
@@ -52,6 +64,7 @@ void Reset_I2C1(void) //Программный сброс шины I2C1
 	CLEAR_BIT(I2C1->CR1, I2C_CR1_PE); //Отключить I2C1
 	
 	SET_BIT(I2C1->CR1, I2C_CR1_SWRST); //Программный сброс I2C1
+	
 	CLEAR_BIT(I2C1->CR1, I2C_CR1_SWRST); //Снять сброс
 	
 	MODIFY_REG(I2C1->CR2, I2C_CR2_FREQ_Msk, 36 << I2C_CR2_FREQ_Pos); // PCLK = 36 МГц
@@ -67,7 +80,7 @@ void Reset_I2C1(void) //Программный сброс шины I2C1
 
 
 /*------------------------------------------------------------------Вспомогательные функции для неблокирующего ожидания флагов I2C1---------------------------*/
-static const uint32_t I2C1_TIMEOUT_MS = 2; //Таймаут ожидания флага (мс)
+static const uint32_t I2C1_TIMEOUT_MS = 50; //Таймаут ожидания флага (мс)
 
 static BME280_Status I2C1_Check_Bus_Error(void) //Проверка ошибок шины I2C1
 {
@@ -208,6 +221,259 @@ static BME280_Status I2C1_Wait_STOP(void) //Ожидание завершени�
 
 
 
+/*------------------------------------------------------------------Чтение калибровочных коэффициентов BME280-------------------------------------------------*/
+typedef struct 
+{
+	uint16_t dig_T1; //Температура T1
+	int16_t dig_T2; //Температура T2
+	int16_t dig_T3; //Температура T3
+	uint16_t dig_P1; //Давление P1
+	int16_t dig_P2; //Давление P2
+	int16_t dig_P3; //Давление P3
+	int16_t dig_P4; //Давление P4
+	int16_t dig_P5; //Давление P5
+	int16_t dig_P6; //Давление P6
+	int16_t dig_P7; //Давление P7
+	int16_t dig_P8; //Давление P8
+	int16_t dig_P9; //Давление P9
+	uint8_t dig_H1; //Влажность H1
+	int16_t dig_H2; //Влажность H2
+	uint8_t dig_H3; //Влажность H3
+	int16_t dig_H4; //Влажность H4
+	int16_t dig_H5; //Влажность H5
+	int8_t dig_H6; //Влажность H6
+	
+} BME280_Calibration_Coefficients;
+
+static BME280_Calibration_Coefficients calibration_coefficients; //Калибровочные коэффициенты, прочитанные при инициализации
+
+static BME280_Status BME280_Read_Registers(uint8_t reg, uint8_t *buffer, uint8_t length) //Прочитать несколько регистров BME280 подряд
+{
+	BME280_Status status; //Результат ожидания флага
+	uint8_t index; //Индекс принимаемого байта
+	
+	if (address_device == 0)
+	{
+		return BME280_ERR_NOT_INITIALIZED; //Датчик не инициализирован
+	}
+	
+	if (buffer == NULL) //Буфер не задан
+	{
+		return BME280_ERR_READ; //Ошибка чтения
+	}
+	
+	if ((length == 0) || (length == 2)) //Неподдерживаемая длина чтения
+	{
+		return BME280_ERR_READ; //Ошибка чтения
+	}
+	
+	status = I2C1_Wait_Idle(); //Ожидание освобождения шины
+	if (status != BME280_OK)
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	CLEAR_BIT(I2C1->CR1, I2C_CR1_POS); //Бит ACK управляет (N)ACK текущего байта, принимаемого в сдвиговом регистре
+	SET_BIT(I2C1->CR1, I2C_CR1_START); //Отправить сигнал старт
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_SB); //Ждем пока SB (Start bit) не станет 1
+	if (status != BME280_OK) //Флаг не дождались
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	//Бит SB очищается программно путем чтения SR1 с последующей записью данных в DR или когда PE = 0
+	I2C1->SR1;
+	I2C1->DR = address_device << 1; //Адрес + запись
+	
+	status = I2C1_Wait_Addr(); //Ждем установки флага AF либо ADDR
+	if (status == BME280_ERR_NACK) //Если адрес записи не подтвержден
+	{
+		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать стоп
+		
+		status = I2C1_Wait_STOP(); //Ожидание STOP
+		if (status != BME280_OK) //Стоп не выполнился
+		{
+			return status; //Вернуть код ошибки
+		}
+		
+		return BME280_ERR_NACK; //Устройство не ответило
+	}
+	
+	if (status != BME280_OK) //Ошибка шины или таймаут
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	I2C1->SR1; //Сброс бита ADDR производится путем последовательного
+	I2C1->SR2; //Чтения SR1 и SR2
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_TXE); //Ждем пока TxE не станет 1. 0 - не пуст, 1 - пуст
+	if (status != BME280_OK) //Флаг не дождались
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	I2C1->DR = reg; //Адрес первого регистра
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_BTF); //Ждем пока BTF станет 1. 0 - Передача байта не завершена, 1 - завершена
+	if (status != BME280_OK) //Флаг не дождались
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	SET_BIT(I2C1->CR1, I2C_CR1_START); //Повторный старт для чтения с ранее установленного адреса
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_SB); //Ждем пока SB (Start bit) не станет 1
+	if (status != BME280_OK) //Флаг не дождались
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	//Бит SB очищается программно путем чтения SR1 с последующей записью данных в DR или когда PE = 0
+	I2C1->SR1;
+	I2C1->DR = address_device << 1 | 1; //Адрес + чтение
+	
+	status = I2C1_Wait_Addr(); //Ждем установки бита AF либо ADDR
+	if (status == BME280_ERR_NACK) //Адрес чтения не подтвержден
+	{
+		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP
+		status = I2C1_Wait_STOP(); //Ожидание STOP
+		if (status != BME280_OK) //Стоп не выполнился
+		{
+			return status; //Вернуть код ошибки
+		}
+		
+		return BME280_ERR_NACK; //Устройство не ответило
+	}
+	
+	if (status != BME280_OK) //Ошибка шины или таймаут
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	SET_BIT(I2C1->CR1, I2C_CR1_ACK); //Разрешаем ACK для приема байтов
+	
+	if (length == 1) //Нужно принять 1 байт
+	{
+		CLEAR_BIT(I2C1->CR1, I2C_CR1_ACK); //Запрещаем ACK после приема одного байта. На линии будет NACK
+		
+		I2C1->SR1; //Сброс бита ADDR производится путем последовательного
+		I2C1->SR2; //Чтения SR1 и SR2
+		
+		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP до чтения байта
+		
+		status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем когда RxNE будет 1. 1 - DR не пуст, 0 пуст
+		if (status != BME280_OK) //Флаг не дождались
+		{
+			return status; //Вернуть код ошибки
+		}
+		
+		buffer[0] = I2C1->DR; //Читаем принятый байт
+		
+		status = I2C1_Wait_STOP(); //Ожидание STOP
+		if (status != BME280_OK) //STOP не выполнился
+		{
+			return status; //Вернуть код ошибки
+		}
+		
+		return BME280_OK; //Чтение завершено
+	}
+	
+	I2C1->SR1; //Сброс бита ADDR производится путем последовательного
+	I2C1->SR2; //Чтения SR1 и SR2
+	
+	for (index = 0; index < (length - 3); index++)
+	{
+		status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем когда RxNE будет 1. 1 - DR не пуст, 0 - пуст
+		if (status != BME280_OK) //Флаг не дождались
+		{
+			return status; //Вернуть код ошибки
+		}
+		
+		buffer[index] = I2C1->DR; //Читаем принятый байт
+	}
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_BTF); //Ждем пока BTF станет 1. 0 - передача байта не завершена, 1 - завершена. (Предпоследний байт в DR, последний - в сдвиговом регистре)
+	if (status != BME280_OK) //Флаг не дождались
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	CLEAR_BIT(I2C1->CR1, I2C_CR1_ACK); //Запрещаем ACK после приема одного байта. На линии будет NACK (Отправляем NACK, потому что следующий байт будет последним)
+	SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP
+	
+	buffer[length - 3] = I2C1->DR; //Читаем байт N-2
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем байт N-1
+	if (status != BME280_OK) //Флаг не дождались
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	buffer[length - 2] = I2C1->DR; //Читаем байт N-1
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем последний байт
+	if (status != BME280_OK) //Флаг не дождались
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	buffer[length - 1] = I2C1->DR; //Читаем последний байт
+	
+	status = I2C1_Wait_STOP(); //Ожидание STOP
+	if (status != BME280_OK) //Стоп не выполнился
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	return BME280_OK; //Чтение завершено
+}
+
+static BME280_Status BME280_Read_Calibration(void) //Читает калибровочные коэффициенты
+{
+	uint8_t calib_TP[26]; //Буфер для коэффициентов давления и температуры (0x88...0xA1)
+	uint8_t calib_H[7]; //Буфер для коэффициентов влажности (0xE1...0xE7)
+	BME280_Status status; //Результат обмена по I2C
+	
+	status = BME280_Read_Registers(0x88, calib_TP, 26); //Читаем калибровочные значения температуры и давления
+	if (status != BME280_OK) //Обмен не удался
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	calibration_coefficients.dig_T1 = (calib_TP[1] << 8) | (calib_TP[0]); //T1, беззнаковый
+	calibration_coefficients.dig_T2 = (calib_TP[3] << 8) | (calib_TP[2]); //T2, знаковый
+	calibration_coefficients.dig_T3 = (calib_TP[5] << 8) | (calib_TP[4]); //T3, знаковый
+	calibration_coefficients.dig_P1 = (calib_TP[7] << 8) | (calib_TP[6]); //P1, беззнаковый
+	calibration_coefficients.dig_P2 = (calib_TP[9] << 8) | (calib_TP[8]); //P2, знаковый
+	calibration_coefficients.dig_P3 = (calib_TP[11] << 8) | (calib_TP[10]); //P3, знаковый
+	calibration_coefficients.dig_P4 = (calib_TP[13] << 8) | (calib_TP[12]); //P4, знаковый
+	calibration_coefficients.dig_P5 = (calib_TP[15] << 8) | (calib_TP[14]); //P5, знаковый
+	calibration_coefficients.dig_P6 = (calib_TP[17] << 8) | (calib_TP[16]); //P6, знаковый
+	calibration_coefficients.dig_P7 = (calib_TP[19] << 8) | (calib_TP[18]); //P7, знаковый
+	calibration_coefficients.dig_P8 = (calib_TP[21] << 8) | (calib_TP[20]); //P8, знаковый
+	calibration_coefficients.dig_P9 = (calib_TP[23] << 8) | (calib_TP[22]); //P9, знаковый
+	calibration_coefficients.dig_H1 = calib_TP[25]; //H1, беззнаковый (0xA1), байт 0xA0 зарезервирован
+	
+	status = BME280_Read_Registers(0xE1, calib_H, 7); //Читаем калибровочные значения влажности
+	if (status != BME280_OK) //Обмен не удался
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	calibration_coefficients.dig_H2 = (calib_H[1] << 8) | calib_H[0]; //H2, знаковый
+	calibration_coefficients.dig_H3 = calib_H[2]; //H3, беззнаковый
+	calibration_coefficients.dig_H4 = ((int8_t)calib_H[3] << 4) | (calib_H[4] & 0x0F); //H4, 12 бит (0xE4 / 0xE5[3:0])
+	calibration_coefficients.dig_H5 = ((int8_t)calib_H[5] << 4) | (calib_H[4] >> 4); //H5, 12 бит (0xE5[7:4] / 0xE6)
+	calibration_coefficients.dig_H6 = (int8_t)calib_H[6]; //H6, знаковый
+	
+	return BME280_OK; //Калибровка прочитана
+}
+/*------------------------------------------------------------------Чтение калибровочных коэффициентов BME280-------------------------------------------------*/
+
+
+
 /*------------------------------------------------------------------Проверка адреса шины I2C1-----------------------------------------------------------------*/
 BME280_Status Check_I2C1_Address(uint8_t address) //Функция проверки заданного адреса шины I2C1
 {
@@ -264,7 +530,7 @@ BME280_Status Check_I2C1_Address(uint8_t address) //Функция провер�
 
 
 /*------------------------------------------------------------------Проверка BME280---------------------------------------------------------------------------*/
-BME280_Status BME280_Identify(void) //Проверка BME280 и считывание калибровочных значений. Вызывать только после инициализации I2C1 и сканирования ее адресов
+BME280_Status BME280_Identify(void) //Проверка BME280. Вызывать только после инициализации I2C1 и сканирования ее адресов
 {
 	uint8_t BME280_Read_ID = 0; //Текущий прочитанный ID с заданного адреса
 	BME280_Status status; //Результат ожидания флага
@@ -358,6 +624,8 @@ BME280_Status BME280_Identify(void) //Проверка BME280 и считыва�
 	I2C1->SR1; //Сброс бита ADDR производится путем последовательного
 	I2C1->SR2; //Чтения SR1 и SR2
 	
+	SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать стоп до чтения байта
+	
 	status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем когда RxNE будет 1. 1 - DR не пуст, 0 - пуст
 	if (status != BME280_OK) //Флаг не дождались
 	{
@@ -366,7 +634,6 @@ BME280_Status BME280_Identify(void) //Проверка BME280 и считыва�
 	
 	BME280_Read_ID = I2C1->DR;
 			
-	SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать стоп
 	status = I2C1_Wait_STOP(); //Ожидание STOP
 	if (status != BME280_OK) //Стоп не выполнился
 	{
@@ -412,7 +679,7 @@ BME280_Status Scan_I2C1_Bus(uint8_t *found_address) //Сканирует шин�
 
 
 /*------------------------------------------------------------------Инициализация BME280----------------------------------------------------------------------*/
-BME280_Status BME280_Init(void) //Функция инициализации BME280
+BME280_Status BME280_Init(void) //Функция инициализации BME280 и считывания калибровочных коэффициентов
 {
 	BME280_Status status;
 	uint8_t address;
@@ -426,7 +693,13 @@ BME280_Status BME280_Init(void) //Функция инициализации BME2
 	
 	address_device = address; //Запоминаем найденный адрес для дальнейшей работы (потом здесь будем писать адрес в массив)
 	
-	return BME280_Identify(); //Проверяем, что это BME280 и читаем калибровку датчика
+	status = BME280_Identify(); //Проверяем, что это BME280
+	if (status != BME280_OK) //ID не совпал или ошибка шины
+	{
+		return status; //Вернуть код ошибки
+	}
+	
+	return BME280_Read_Calibration(); //Читаем калибровочные значения
 }
 /*------------------------------------------------------------------Инициализация BME280----------------------------------------------------------------------*/
 
@@ -445,5 +718,4 @@ const char * BME280_Status_Text(BME280_Status status) //Возвращает т�
 	}
 	return text;
 }
-
 /*------------------------------------------------------------------Возвращение текста ошибки для вывода на экран---------------------------------------------*/
