@@ -72,7 +72,7 @@ void Reset_I2C1(void) //Программный сброс шины I2C1
 	MODIFY_REG(I2C1->CR2, I2C_CR2_FREQ_Msk, 36 << I2C_CR2_FREQ_Pos); // PCLK = 36 МГц
 
 	CLEAR_BIT(I2C1->CCR, I2C_CCR_FS); //Standart Mode I2C1
-	MODIFY_REG(I2C1->CCR, I2C_CCR_CCR_Msk, 180 << I2C_CCR_CCR_Pos); //Для 100 кГц
+	MODIFY_REG(I2C1->CCR, I2C_CCR_CCR_Msk, 1800 << I2C_CCR_CCR_Pos); //Для 10 кГц
 	MODIFY_REG(I2C1->TRISE, I2C_TRISE_TRISE_Msk, 37 << I2C_TRISE_TRISE_Pos); //Для 100 кГц
 	
 	SET_BIT(I2C1->CR1, I2C_CR1_PE); //Включить I2C1
@@ -82,7 +82,7 @@ void Reset_I2C1(void) //Программный сброс шины I2C1
 
 
 /*------------------------------------------------------------------Вспомогательные функции для неблокирующего ожидания флагов I2C1---------------------------*/
-static const uint32_t I2C1_TIMEOUT_MS = 50; //Таймаут ожидания флага (мс)
+static const uint32_t I2C1_TIMEOUT_MS = 200; //Таймаут ожидания флага (мс)
 
 static BME280_Status I2C1_Check_Bus_Error(void) //Проверка ошибок шины I2C1
 {
@@ -186,6 +186,12 @@ static BME280_Status I2C1_Wait_Addr(void) //Ожидание ответа по �
 	{
 		CLEAR_BIT(I2C1->SR1, I2C_SR1_AF); //Бит AF сбрасывается программно после NACK
 		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Генерируем STOP в конце в любом случае
+		status = I2C1_Wait_STOP(); //Ожидание завершения STOP
+		if (status != BME280_OK) //Стоп не выполнился
+		{
+			return status; //Вернуть код ошибки
+		}
+		
 		return BME280_ERR_NACK; //Устройство не ответило
 	}
 	return BME280_OK; //Устройство ответило
@@ -290,23 +296,10 @@ static BME280_Status BME280_Read_Registers(uint8_t reg, uint8_t *buffer, uint8_t
 	I2C1->DR = address_device << 1; //Адрес + запись
 	
 	status = I2C1_Wait_Addr(); //Ждем установки флага AF либо ADDR
-	if (status == BME280_ERR_NACK) //Если адрес записи не подтвержден
-	{
-		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать стоп
-		
-		status = I2C1_Wait_STOP(); //Ожидание STOP
-		if (status != BME280_OK) //Стоп не выполнился
-		{
-			return status; //Вернуть код ошибки
-		}
-		
-		return BME280_ERR_NACK; //Устройство не ответило
-	}
-	
-	if (status != BME280_OK) //Ошибка шины или таймаут
-	{
+	if (status != BME280_OK) //Если адрес записи не подтвержден
+	{	
 		return status; //Вернуть код ошибки
-	}
+	}	
 	
 	I2C1->SR1; //Сброс бита ADDR производится путем последовательного
 	I2C1->SR2; //Чтения SR1 и SR2
@@ -338,19 +331,7 @@ static BME280_Status BME280_Read_Registers(uint8_t reg, uint8_t *buffer, uint8_t
 	I2C1->DR = address_device << 1 | 1; //Адрес + чтение
 	
 	status = I2C1_Wait_Addr(); //Ждем установки бита AF либо ADDR
-	if (status == BME280_ERR_NACK) //Адрес чтения не подтвержден
-	{
-		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP
-		status = I2C1_Wait_STOP(); //Ожидание STOP
-		if (status != BME280_OK) //Стоп не выполнился
-		{
-			return status; //Вернуть код ошибки
-		}
-		
-		return BME280_ERR_NACK; //Устройство не ответило
-	}
-	
-	if (status != BME280_OK) //Ошибка шины или таймаут
+	if (status != BME280_OK) //Адрес чтения не подтвержден
 	{
 		return status; //Вернуть код ошибки
 	}
@@ -403,9 +384,6 @@ static BME280_Status BME280_Read_Registers(uint8_t reg, uint8_t *buffer, uint8_t
 		return status; //Вернуть код ошибки
 	}
 	
-	CLEAR_BIT(I2C1->CR1, I2C_CR1_ACK); //Запрещаем ACK после приема одного байта. На линии будет NACK (Отправляем NACK, потому что следующий байт будет последним)
-	SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP
-	
 	buffer[length - 3] = I2C1->DR; //Читаем байт N-2
 	
 	status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем байт N-1
@@ -415,6 +393,9 @@ static BME280_Status BME280_Read_Registers(uint8_t reg, uint8_t *buffer, uint8_t
 	}
 	
 	buffer[length - 2] = I2C1->DR; //Читаем байт N-1
+	
+	CLEAR_BIT(I2C1->CR1, I2C_CR1_ACK); //Запрещаем ACK после приема одного байта. На линии будет NACK (Отправляем NACK, потому что следующий байт будет последним)
+	SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP
 	
 	status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем последний байт
 	if (status != BME280_OK) //Флаг не дождались
@@ -480,7 +461,6 @@ static BME280_Status BME280_Read_Calibration(void) //Читает калибро
 /*------------------------------------------------------------------Проверка адреса шины I2C1-----------------------------------------------------------------*/
 BME280_Status Check_I2C1_Address(uint8_t address) //Функция проверки заданного адреса шины I2C1
 {
-	BME280_Status result = BME280_ERR_NACK; //По умолчанию считаем, что устройство не ответило
 	BME280_Status status; //Результат ожидания флага
 	
 	status = I2C1_Wait_Idle(); //Ожидание освобождения шины
@@ -504,26 +484,28 @@ BME280_Status Check_I2C1_Address(uint8_t address) //Функция провер�
 	
 	//Бит SB очищается программно путем чтения SR1 с последующей записью данных в DR или когда PE = 0
 	I2C1->SR1;
-	I2C1->DR = address << 1; //Адрес + запись
+	I2C1->DR = address << 1 | 1; //Адрес + чтение
 	
 	status = I2C1_Wait_Addr(); //Ждем установки флага AF либо ADDR
-	if (status == BME280_ERR_NACK) //Устройство не ответило
-	{
-		CLEAR_BIT(I2C1->SR1, I2C_SR1_AF); //Сброс AF ДО генерации STOP
-		result = BME280_ERR_NACK; //Адрес не подтвержден
-	}
-	else if (status != BME280_OK) //Ошибка шины или таймаут
+	if (status != BME280_OK) //Устройство не ответило
 	{
 		return status; //Вернуть код ошибки
 	}
-	else //Устройство ответило
+	
+	CLEAR_BIT(I2C1->CR1, I2C_CR1_ACK); //Запрещаем ACK после приема одного байта. На линии будет NACK
+	
+	I2C1->SR1; //Сброс бита ADDR производится путем последовательного
+	I2C1->SR2; //Чтения SR1 и SR2
+	
+	SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать стоп до чтения байта
+	
+	status = I2C1_Wait_Set_SR1(I2C_SR1_RXNE); //Ждем когда RxNE будет 1. 1 - DR не пуст, 0 - пуст
+	if (status != BME280_OK) //Флаг не дождались
 	{
-		I2C1->SR1; //Сброс бита ADDR производится путем последовательного
-		I2C1->SR2; //Чтения SR1 и SR2
-		result = BME280_OK; //Устройство ответило
+		return status; //Вернуть код ошибки
 	}
 	
-	SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Генерируем стоп в конце в любом случае
+	I2C1->DR; //Читаем принятый байт для сброса RxNE
 	
 	status = I2C1_Wait_STOP(); //Ожидание STOP
 	if (status != BME280_OK) //Стоп не выполнился
@@ -531,7 +513,7 @@ BME280_Status Check_I2C1_Address(uint8_t address) //Функция провер�
 		return status; //Вернуть код ошибки
 	}
 	
-	return result; //OK или NACK
+	return BME280_OK; //Устройство ответило
 }
 /*------------------------------------------------------------------Проверка адреса шины I2C1-----------------------------------------------------------------*/
 
@@ -563,21 +545,8 @@ BME280_Status BME280_Identify(void) //Проверка BME280. Вызывать 
 	I2C1->DR = address_device << 1; //Адрес + запись
 	
 	status = I2C1_Wait_Addr(); //Ждем установки флага AF либо ADDR
-	if (status == BME280_ERR_NACK) //Если адрес записи не подтвержден
-	{
-		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP
-		
-		status = I2C1_Wait_STOP(); //Ожидание STOP
-		if (status != BME280_OK) //Стоп не выполнился
-		{
-			return status; //Вернуть код ошибки
-		}
-		
-		return BME280_ERR_NACK; //Устройство не ответило
-	}
-	
-	if (status != BME280_OK) //Ошибка шины или таймаут
-	{
+	if (status != BME280_OK) //Если адрес записи не подтвержден
+	{	
 		return status; //Вернуть код ошибки
 	}
 	
@@ -596,7 +565,8 @@ BME280_Status BME280_Identify(void) //Проверка BME280. Вызывать 
 	{
 		return status; //Вернуть код ошибки
 	}
-			
+	
+	
 	SET_BIT(I2C1->CR1, I2C_CR1_START); //Повторный старт (для чтения с ранее установленного адреса 0xD0)
 	
 	status = I2C1_Wait_Set_SR1(I2C_SR1_SB); //Ждем пока SB (Start bit) не станет 1
@@ -609,24 +579,12 @@ BME280_Status BME280_Identify(void) //Проверка BME280. Вызывать 
 	I2C1->DR = address_device << 1 | 1; //Адрес + чтение
 	
 	status = I2C1_Wait_Addr(); //Ждем установки флага AF либо ADDR
-	if (status == BME280_ERR_NACK) //Адрес чтения не подтвержден
-	{
-		SET_BIT(I2C1->CR1, I2C_CR1_STOP); //Сформировать STOP
-		
-		status = I2C1_Wait_STOP(); //Ожидание STOP
-		if (status != BME280_OK) //Стоп не выполнился
-		{
-			return status; //Вернуть код ошибки
-		}
-		
-		return BME280_ERR_NACK; //Устройство не ответило
-	}
-	
-	if (status != BME280_OK) //Ошибка шины или таймаут
+	if (status != BME280_OK) //Адрес чтения не подтвержден
 	{
 		return status; //Вернуть код ошибки
+
 	}
-	
+
 	CLEAR_BIT(I2C1->CR1, I2C_CR1_ACK); //Запрещаем ACK после приема одного байта. На линии будет NACK
 	
 	I2C1->SR1; //Сброс бита ADDR производится путем последовательного
